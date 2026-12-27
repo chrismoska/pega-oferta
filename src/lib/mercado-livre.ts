@@ -135,12 +135,50 @@ function urlProdutoMercadoLivre(valor: string): URL | undefined {
   }
 }
 
+/** Roda dentro da pagina do produto. O preco e o de comprar agora. */
+export function lerTelaMercadoLivre(): PaginaMercadoLivre {
+  const imagem = document.querySelector<HTMLImageElement>("img.ui-pdp-gallery__figure__image");
+  const valor = (e: Element | null | undefined) => {
+    if (!e) return 0;
+    const inteiro = (e.querySelector(".andes-money-amount__fraction")?.textContent || "").replace(/\D/g, "");
+    const centavos = (e.querySelector(".andes-money-amount__cents")?.textContent || "").replace(/\D/g, "");
+    return Number(`${inteiro || 0}.${centavos || 0}`) || 0;
+  };
+  const caixa = document.querySelector(".ui-pdp-price");
+  const aviso = document.querySelector(".ui-pdp-buybox .ui-pdp-shipping-message__text, .ui-pdp-message, .andes-message")?.textContent || "";
+  const preco = valor(caixa?.querySelector(".ui-pdp-price__second-line .andes-money-amount")) ||
+    Number(document.querySelector<HTMLMetaElement>('meta[itemprop="price"]')?.content) || 0;
+  return {
+    foto: document.querySelector<HTMLMetaElement>('meta[property="og:image:secure_url"], meta[property="og:image"]')?.content || imagem?.currentSrc || imagem?.src || "",
+    preco,
+    preco_antigo: valor(caixa?.querySelector("s.andes-money-amount, .andes-money-amount--previous")),
+    acabou: /pausado|finalizado|sem estoque|indispon[ií]vel|n[aã]o est[aá] dispon[ií]vel/i.test(aviso),
+  };
+}
+
+export interface PaginaMercadoLivre {
+  foto: string;
+  preco: number;
+  preco_antigo: number;
+  acabou: boolean;
+}
+
+/** Paginas lidas ha pouco: a foto e a conferencia do preco usam a mesma visita. */
+const lidas = new Map<string, { em: number; pagina: PaginaMercadoLivre }>();
+
 /** Foto do produto lida na pagina aberta no Chrome logado. "" se nao tiver login ou nao der. */
 export async function extrairFotoProdutoMercadoLivre(url: string): Promise<string> {
+  return (await lerProdutoMercadoLivre(url))?.foto || "";
+}
+
+/** Foto, preco e estoque da pagina do produto no Chrome logado. null se nao tiver login ou nao der. */
+export async function lerProdutoMercadoLivre(url: string): Promise<PaginaMercadoLivre | null> {
   const produto = urlProdutoMercadoLivre(url);
-  if (!produto || !temLogin()) return "";
+  if (!produto || !temLogin()) return null;
   return naFila(async () => {
-    if (!(await liberarConsulta())) return "";
+    const antes = lidas.get(produto.href);
+    if (antes && Date.now() - antes.em < 10 * 60_000) return antes.pagina;
+    if (!(await liberarConsulta())) return null;
     // So deixa a aba falar com o proprio Mercado Livre e so navegar para pagina de produto
     const filtrar = async (rota: Route) => {
       const pedido = rota.request();
@@ -165,24 +203,22 @@ export async function extrairFotoProdutoMercadoLivre(url: string): Promise<strin
       const resposta = await aba.goto(produto.href, { waitUntil: "domcontentloaded", timeout: 15_000 });
       if (resposta?.status() === 429) {
         pausar(await resposta.headerValue("retry-after"));
-        return "";
+        return null;
       }
       if (resposta?.status() === 401 || resposta?.status() === 403 || /\/captcha\//i.test(aba.url())) {
         estado.pegaMercadoLivrePedeLogin = true;
-        return "";
+        return null;
       }
-      if (!resposta?.ok() || !urlProdutoMercadoLivre(aba.url())) return "";
+      if (resposta?.status() === 404) return { foto: "", preco: 0, preco_antigo: 0, acabou: true };
+      if (!resposta?.ok() || !urlProdutoMercadoLivre(aba.url())) return null;
       estado.pegaMercadoLivrePausas429 = 0;
-      const foto = await aba.evaluate(
-        () =>
-          document.querySelector<HTMLMetaElement>('meta[property="og:image:secure_url"], meta[property="og:image"]')?.content ||
-          document.querySelector<HTMLImageElement>("img.ui-pdp-gallery__figure__image")?.currentSrc ||
-          document.querySelector<HTMLImageElement>("img.ui-pdp-gallery__figure__image")?.src ||
-          ""
-      );
-      return /^https:\/\/[a-z0-9.-]*mlstatic\.com\//i.test(foto) ? foto : "";
+      const bruto = await aba.evaluate(lerTelaMercadoLivre);
+      const lida = { ...bruto, foto: /^https:\/\/[a-z0-9.-]*mlstatic\.com\//i.test(bruto.foto) ? bruto.foto : "" };
+      if (lidas.size > 300) lidas.clear();
+      lidas.set(produto.href, { em: Date.now(), pagina: lida });
+      return lida;
     } catch {
-      return "";
+      return null;
     } finally {
       await aba?.unroute("**/*", filtrar).catch(() => {});
     }
